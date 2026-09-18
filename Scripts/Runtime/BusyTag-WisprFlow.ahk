@@ -15,6 +15,15 @@ global BusyTagLogDirectory := EnvGet("LOCALAPPDATA") "\XferWorx\BusyTag-WisprFlo
 global BusyTagRequestFlag := BusyTagLogDirectory "\DictationRequested.flag"
 global BusyTagStatusFile := BusyTagLogDirectory "\BusyTagAutomation.status"
 global BusyTagPowerShellHostFile := EnvGet("LOCALAPPDATA") "\XferWorx\BusyTag-WisprFlow\Runtime\PowerShellHost.txt"
+global BusyTagDesiredStateFile := BusyTagLogDirectory "\DesiredState.json"
+global BusyTagDeviceOfflineFlag := BusyTagLogDirectory "\DeviceOffline.flag"
+global BusyTagSessionId := A_NowUTC "-" ProcessExist()
+global BusyTagRequestSequence := 0
+global BusyTagPendingAction := ""
+global BusyTagPendingRequestId := ""
+global BusyTagReconnectInFlight := false
+global BusyTagActionDebounceMilliseconds := 75
+global BusyTagReconnectPollMilliseconds := 5000
 ; 2026-08-20: Use the PowerShell host selected during installation.
 ; Prior 2026-08-20 logic:
 global WindowsPowerShell := A_WinDir "\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -31,6 +40,7 @@ try {
 }
 WriteBusyTagRuntimeStatus("Running")
 SetDictationRequested(false)
+SetTimer(CheckBusyTagDeviceConnection, BusyTagReconnectPollMilliseconds)
 OnExit(ShutdownBusyTagRuntime)
 
 ; The tilde (~) lets the original Ctrl+Windows keystrokes continue to Wispr Flow.
@@ -83,8 +93,13 @@ StartBusyTagDictation(*) {
         return
 
     BusyTagIsDictating := true
-    SetDictationRequested(true)
-    RunBusyTagAction("Start")
+    ; 2026-09-18: Publish a versioned request and debounce the device action so
+    ; rapid press/release cycles converge on the newest requested state.
+    ; Prior 2026-09-18 logic:
+    ; SetDictationRequested(true)
+    ; RunBusyTagAction("Start")
+    requestId := SetDictationRequested(true)
+    QueueBusyTagAction("Start", requestId)
 }
 
 ; Stops dictation mode when either key in an active Ctrl+Windows chord is released.
@@ -95,41 +110,167 @@ StopBusyTagDictation(*) {
         return
 
     BusyTagIsDictating := false
-    SetDictationRequested(false)
-    RunBusyTagAction("Stop")
+    ; 2026-09-18: Publish a versioned request and debounce the device action so
+    ; a stale Stop cannot overtake a newer Start at the PowerShell mutex.
+    ; Prior 2026-09-18 logic:
+    ; SetDictationRequested(false)
+    ; RunBusyTagAction("Stop")
+    requestId := SetDictationRequested(false)
+    QueueBusyTagAction("Stop", requestId)
 }
 
 SetDictationRequested(isRequested) {
-    global BusyTagRequestFlag
+    ; 2026-09-18: Add the desired-state path and request sequence needed for
+    ; atomic versioned requests.
+    ; Prior 2026-09-18 logic:
+    ; global BusyTagRequestFlag
+    global BusyTagRequestFlag, BusyTagDesiredStateFile, BusyTagSessionId, BusyTagRequestSequence
 
-    if (isRequested) {
-        try FileDelete(BusyTagRequestFlag)
-        FileAppend(A_Now, BusyTagRequestFlag, "UTF-8")
-    } else {
-        try FileDelete(BusyTagRequestFlag)
+    ; 2026-09-18: Keep the compatibility flag, but also atomically publish a
+    ; unique request ID so serialized PowerShell actions can reject stale work.
+    ; Prior 2026-09-18 logic:
+    ; if (isRequested) {
+    ;     try FileDelete(BusyTagRequestFlag)
+    ;     FileAppend(A_Now, BusyTagRequestFlag, "UTF-8")
+    ; } else {
+    ;     try FileDelete(BusyTagRequestFlag)
+    ; }
+    Critical "On"
+    try {
+        BusyTagRequestSequence += 1
+        requestId := BusyTagSessionId "-" BusyTagRequestSequence
+
+        if (isRequested) {
+            try FileDelete(BusyTagRequestFlag)
+            FileAppend(A_Now, BusyTagRequestFlag, "UTF-8")
+        } else {
+            try FileDelete(BusyTagRequestFlag)
+        }
+
+        requestedJson := isRequested ? "true" : "false"
+        ; 2026-09-18: Build the JSON envelope explicitly because AutoHotkey's
+        ; Format function preserves doubled outer braces instead of escaping them.
+        ; Prior 2026-09-18 logic:
+        ; stateText := Format('{{"RequestId":"{1}","IsRequested":{2},"Updated":"{3}"}}',
+        ;     requestId, requestedJson, A_NowUTC)
+        ; 2026-09-18: Keep implicit string concatenation on one expression line
+        ; so AutoHotkey does not parse the continued JSON fragment as an action.
+        ; Prior 2026-09-18 logic:
+        ; stateText := '{"RequestId":"' requestId '","IsRequested":' requestedJson
+        ;     ',"Updated":"' A_NowUTC '"}'
+        stateText := '{"RequestId":"' requestId '","IsRequested":' requestedJson ',"Updated":"' A_NowUTC '"}'
+        temporaryStateFile := BusyTagDesiredStateFile "." ProcessExist() ".tmp"
+        try FileDelete(temporaryStateFile)
+        FileAppend(stateText, temporaryStateFile, "UTF-8")
+        FileMove(temporaryStateFile, BusyTagDesiredStateFile, 1)
+        return requestId
+    } finally {
+        Critical "Off"
     }
 }
 
-RunBusyTagAction(action) {
+; Coalesces closely spaced hotkey transitions before starting device work.
+QueueBusyTagAction(action, requestId) {
+    global BusyTagPendingAction, BusyTagPendingRequestId, BusyTagActionDebounceMilliseconds
+
+    BusyTagPendingAction := action
+    BusyTagPendingRequestId := requestId
+    SetTimer(FlushBusyTagAction, -BusyTagActionDebounceMilliseconds)
+}
+
+; Starts only the newest debounced action and leaves reconnect work to the port monitor.
+FlushBusyTagAction() {
+    global BusyTagPendingAction, BusyTagPendingRequestId, BusyTagDeviceOfflineFlag
+
+    if (BusyTagPendingAction = "" || FileExist(BusyTagDeviceOfflineFlag))
+        return
+
+    action := BusyTagPendingAction
+    requestId := BusyTagPendingRequestId
+    BusyTagPendingAction := ""
+    BusyTagPendingRequestId := ""
+    RunBusyTagAction(action, requestId)
+}
+
+; 2026-09-18: Pass the desired-state version and avoid blocking the hotkey thread.
+; Prior 2026-09-18 logic:
+; RunBusyTagAction(action) {
+RunBusyTagAction(action, requestId, waitForCompletion := false) {
     global BusyTagRuntimeScript, WindowsPowerShell
 
-    command := Format('"{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}" -Action {3}',
-        WindowsPowerShell, BusyTagRuntimeScript, action)
+    ; Prior 2026-09-18 logic:
+    ; command := Format('"{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}" -Action {3}',
+    ;     WindowsPowerShell, BusyTagRuntimeScript, action)
+    command := Format('"{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}" -Action {3} -RequestId "{4}"',
+        WindowsPowerShell, BusyTagRuntimeScript, action, requestId)
 
     try {
-        exitCode := RunWait(command, A_ScriptDir, "Hide")
-        if (exitCode != 0)
-            TrayTip("BusyTag automation", "The " action " action failed. Check the Logs folder.", 5)
+        ; Prior 2026-09-18 logic:
+        ; exitCode := RunWait(command, A_ScriptDir, "Hide")
+        ; if (exitCode != 0)
+        ;     TrayTip("BusyTag automation", "The " action " action failed. Check the Logs folder.", 5)
+        if (waitForCompletion) {
+            exitCode := RunWait(command, A_ScriptDir, "Hide")
+            if (exitCode != 0)
+                TrayTip("BusyTag automation", "The " action " action failed. Check the Logs folder.", 5)
+        } else {
+            Run(command, A_ScriptDir, "Hide")
+        }
     } catch as err {
         TrayTip("BusyTag automation", err.Message, 5)
     }
 }
 
+; Checks the device-offline marker without launching a polling process.
+CheckBusyTagDeviceConnection(*) {
+    global BusyTagDeviceOfflineFlag, BusyTagReconnectInFlight
+    global BusyTagIsDictating, BusyTagRequestSequence, BusyTagSessionId
+    global BusyTagPendingAction, BusyTagPendingRequestId
+
+    if (!FileExist(BusyTagDeviceOfflineFlag)) {
+        BusyTagReconnectInFlight := false
+        return
+    }
+
+    try portName := Trim(FileRead(BusyTagDeviceOfflineFlag))
+    catch
+        return
+
+    if (portName = "" || BusyTagReconnectInFlight || !IsBusyTagSerialPortAvailable(portName))
+        return
+
+    BusyTagReconnectInFlight := true
+    BusyTagPendingAction := ""
+    BusyTagPendingRequestId := ""
+    currentRequestId := BusyTagSessionId "-" BusyTagRequestSequence
+    currentAction := BusyTagIsDictating ? "Start" : "Stop"
+    RunBusyTagAction(currentAction, currentRequestId)
+    SetTimer(ResetBusyTagReconnectAttempt, -10000)
+}
+
+; Uses the Windows DOS-device map to detect a COM port with negligible polling cost.
+IsBusyTagSerialPortAvailable(portName) {
+    targetBuffer := Buffer(2048, 0)
+    return DllCall("QueryDosDevice", "Str", portName, "Ptr", targetBuffer.Ptr,
+        "UInt", targetBuffer.Size // 2, "UInt") != 0
+}
+
+; Allows another reconnect attempt if the prior attempt did not clear the offline marker.
+ResetBusyTagReconnectAttempt() {
+    global BusyTagReconnectInFlight
+    BusyTagReconnectInFlight := false
+}
+
 ; Writes the final runtime state and attempts one last restoration when AHK exits.
 ShutdownBusyTagRuntime(*) {
-    SetDictationRequested(false)
+    ; 2026-09-18: Wait only for the final shutdown restoration; normal hotkey
+    ; transitions now run asynchronously to keep the listener responsive.
+    ; Prior 2026-09-18 logic:
+    ; SetDictationRequested(false)
+    ; RunBusyTagAction("Stop")
+    requestId := SetDictationRequested(false)
     WriteBusyTagRuntimeStatus("Stopping")
-    RunBusyTagAction("Stop")
+    RunBusyTagAction("Stop", requestId, true)
     WriteBusyTagRuntimeStatus("Stopped")
 }
 

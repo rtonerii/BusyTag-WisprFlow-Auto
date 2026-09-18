@@ -18,7 +18,12 @@ Restrictions:   See the repository README and license terms when published.
 param(
     [Parameter(Mandatory)]
     [ValidateSet('Start', 'Stop')]
-    [string]$Action
+    # 2026-09-18: Accept a request-version parameter used to reject stale work.
+    # Prior 2026-09-18 logic:
+    # [string]$Action
+    [string]$Action,
+
+    [string]$RequestId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +37,8 @@ $LogDirectory = Join-Path $env:LOCALAPPDATA 'XferWorx\BusyTag-WisprFlow\Logs'
 $StatePath = Join-Path $LogDirectory 'PreviousState.json'
 $LogPath = Join-Path $LogDirectory 'BusyTagAutomation.log'
 $RequestFlagPath = Join-Path $LogDirectory 'DictationRequested.flag'
+$DesiredStatePath = Join-Path $LogDirectory 'DesiredState.json'
+$DeviceOfflinePath = Join-Path $LogDirectory 'DeviceOffline.flag'
 # 2026-08-17: Use the user-local provisioned CLI so the project does not depend
 # on a manually maintained installation under the user's profile root.
 # Prior 2026-08-17 logic:
@@ -120,6 +127,108 @@ function Test-DictationRequested {
     return Test-Path -LiteralPath $RequestFlagPath -PathType Leaf
 }
 
+function Get-BusyTagDesiredState {
+    <#
+    .SYNOPSIS
+        Reads the newest desired BusyTag state published by AutoHotkey.
+
+    .DESCRIPTION
+        Returns the versioned request used to coalesce rapid hotkey transitions.
+        A null result lets legacy or manual controller calls retain their prior
+        request-flag behavior.
+    #>
+    if (-not (Test-Path -LiteralPath $DesiredStatePath -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        return Get-Content -LiteralPath $DesiredStatePath -Raw | ConvertFrom-Json
+    } catch {
+        Write-AutomationLog "WARNING: desired-state file could not be read: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Test-BusyTagRequestCurrent {
+    <#
+    .SYNOPSIS
+        Confirms that a serialized device action still matches the newest request.
+
+    .DESCRIPTION
+        Prevents an older Start or Stop process from changing the BusyTag after a
+        newer hotkey transition has superseded it. Calls without a request ID use
+        the legacy request flag so manual diagnostics remain compatible.
+
+    .PARAMETER ExpectedRequested
+        The desired dictation state associated with the current action.
+    #>
+    param([Parameter(Mandatory)] [bool]$ExpectedRequested)
+
+    if ([string]::IsNullOrWhiteSpace($RequestId)) {
+        return (Test-DictationRequested) -eq $ExpectedRequested
+    }
+
+    $desiredState = Get-BusyTagDesiredState
+    if ($null -eq $desiredState) {
+        return $false
+    }
+
+    return [string]$desiredState.RequestId -eq $RequestId -and
+        [bool]$desiredState.IsRequested -eq $ExpectedRequested
+}
+
+function Test-BusyTagSerialPortAvailable {
+    <#
+    .SYNOPSIS
+        Checks whether Windows currently exposes the configured serial port.
+
+    .DESCRIPTION
+        Distinguishes an intentionally unplugged BusyTag from a command failure
+        before attempting to open the port or close desktop applications.
+
+    .PARAMETER PortName
+        The configured COM port name to locate.
+    #>
+    param([Parameter(Mandatory)] [string]$PortName)
+
+    return [System.IO.Ports.SerialPort]::GetPortNames() -contains $PortName
+}
+
+function Set-BusyTagDeviceAvailability {
+    <#
+    .SYNOPSIS
+        Records transitions between connected and disconnected device states.
+
+    .DESCRIPTION
+        Creates a lightweight offline marker that lets AutoHotkey suppress device
+        work while the BusyTag is unplugged. Logging occurs only when availability
+        changes, preventing repeated missing-port exceptions from flooding the log.
+
+    .PARAMETER Available
+        Indicates whether the configured serial port is currently available.
+
+    .PARAMETER PortName
+        The configured COM port represented by the availability marker.
+    #>
+    param(
+        [Parameter(Mandatory)] [bool]$Available,
+        [Parameter(Mandatory)] [string]$PortName
+    )
+
+    if ($Available) {
+        if (Test-Path -LiteralPath $DeviceOfflinePath -PathType Leaf) {
+            Remove-Item -LiteralPath $DeviceOfflinePath -Force
+            Write-AutomationLog "DEVICE ONLINE: serial port '$PortName' is available; reconciling current state."
+        }
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $DeviceOfflinePath -PathType Leaf)) {
+        Set-Content -LiteralPath $DeviceOfflinePath -Value $PortName -Encoding UTF8
+        Write-AutomationLog "DEVICE OFFLINE: serial port '$PortName' is not registered; device actions are paused."
+    }
+}
+
 function Invoke-BusyTagImageUpload {
     <#
     .SYNOPSIS
@@ -181,11 +290,28 @@ try {
         throw 'Another BusyTag action did not finish within 10 seconds.'
     }
 
+    # 2026-09-18: Validate both Start and Stop against the newest versioned
+    # request after acquiring the mutex so out-of-order waiters cannot act.
+    # Prior 2026-09-18 logic:
+    # if ($Action -eq 'Start') {
+    #     if (-not (Test-DictationRequested)) {
+    #         Write-AutomationLog 'CANCELLED: dictation was released before startup.'
+    #         exit 0
+    #     }
+    $expectedRequested = $Action -eq 'Start'
+    if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $expectedRequested)) {
+        Write-AutomationLog "COALESCED: superseded $Action request was skipped."
+        exit 0
+    }
+
+    $configuredPort = [string]$config.Port
+    if (-not (Test-BusyTagSerialPortAvailable -PortName $configuredPort)) {
+        Set-BusyTagDeviceAvailability -Available $false -PortName $configuredPort
+        exit 0
+    }
+    Set-BusyTagDeviceAvailability -Available $true -PortName $configuredPort
+
     if ($Action -eq 'Start') {
-        if (-not (Test-DictationRequested)) {
-            Write-AutomationLog 'CANCELLED: dictation was released before startup.'
-            exit 0
-        }
 
         # 2026-08-14: Expanded shutdown coverage to include Luxafor processes.
         # Prior 2026-08-14 logic:
@@ -234,11 +360,34 @@ try {
     Start-Sleep -Milliseconds 100
 
     if ($Action -eq 'Start') {
-        $previousState = Get-BusyTagState -SerialPort $serialPort
-        $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
+        # 2026-09-18: Preserve the first valid baseline until Stop restores it;
+        # never replace it with the dictation image during overlapping Starts.
+        # Prior 2026-09-18 logic:
+        # $previousState = Get-BusyTagState -SerialPort $serialPort
+        # $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
+        $previousState = $null
+        if (Test-Path -LiteralPath $StatePath -PathType Leaf) {
+            $previousState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        } else {
+            $currentState = Get-BusyTagState -SerialPort $serialPort
+            $currentStateIsDictating =
+                $currentState.CurrentImage -eq [string]$config.DictatingImage -and
+                $currentState.LedPins -eq [int]$config.DictatingLedPins -and
+                $currentState.LedHex -eq ([string]$config.DictatingLedHex).ToUpperInvariant()
 
-        if (-not (Test-DictationRequested)) {
-            Write-AutomationLog 'CANCELLED: dictation was released before display.'
+            if ($currentStateIsDictating) {
+                Write-AutomationLog 'WARNING: baseline capture skipped because the device already showed the dictation state.'
+            } else {
+                $previousState = $currentState
+                $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
+            }
+        }
+
+        # Prior 2026-09-18 logic:
+        # if (-not (Test-DictationRequested)) {
+        #     Write-AutomationLog 'CANCELLED: dictation was released before display.'
+        if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+            Write-AutomationLog 'COALESCED: Start was superseded before display.'
             exit 0
         }
 
@@ -258,18 +407,34 @@ try {
             if (-not (Invoke-BusyTagImageUpload -Port $serialPort.PortName -ImagePath $imagePath)) {
                 exit 0
             }
+
+            if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+                Write-AutomationLog 'COALESCED: Start was superseded after image upload.'
+                exit 0
+            }
             $serialPort.Open()
             Start-Sleep -Milliseconds 100
             Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
         }
 
-        if (-not (Test-DictationRequested)) {
-            Write-AutomationLog 'CANCELLED: dictation was released before LED override.'
+        # Prior 2026-09-18 logic:
+        # if (-not (Test-DictationRequested)) {
+        #     Write-AutomationLog 'CANCELLED: dictation was released before LED override.'
+        if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+            Write-AutomationLog 'COALESCED: Start was superseded before LED override.'
             exit 0
         }
 
         Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($config.DictatingLedPins),$($config.DictatingLedHex)" -ExpectedPattern 'OK' | Out-Null
-        Write-AutomationLog "Dictating state enabled; saved image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
+        # 2026-09-18: Distinguish a reusable baseline from an already-stuck
+        # dictation display that cannot safely be treated as the prior state.
+        # Prior 2026-09-18 logic:
+        # Write-AutomationLog "Dictating state enabled; saved image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
+        if ($null -ne $previousState) {
+            Write-AutomationLog "Dictating state enabled; baseline image '$($previousState.CurrentImage)' and LED $($previousState.LedHex) retained."
+        } else {
+            Write-AutomationLog 'Dictating state enabled; no restorable baseline was captured.'
+        }
     } else {
         if (-not (Test-Path -LiteralPath $StatePath)) {
             Write-AutomationLog 'No saved state was present; nothing was restored.'
@@ -283,6 +448,18 @@ try {
         Write-AutomationLog "Previous state restored: image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
     }
 } catch {
+    # 2026-09-18: A port that disappears during an action enters the normal
+    # offline state instead of producing an exception for every later toggle.
+    # Prior 2026-09-18 logic:
+    # Write-AutomationLog "ERROR: $($_.Exception.Message)"
+    # Write-Error $_
+    # exit 1
+    if ($null -ne $config -and
+        -not (Test-BusyTagSerialPortAvailable -PortName ([string]$config.Port))) {
+        Set-BusyTagDeviceAvailability -Available $false -PortName ([string]$config.Port)
+        exit 0
+    }
+
     Write-AutomationLog "ERROR: $($_.Exception.Message)"
     Write-Error $_
     exit 1
