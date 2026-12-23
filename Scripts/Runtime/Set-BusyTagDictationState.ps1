@@ -7,23 +7,40 @@ Description:    Captures, applies, and restores BusyTag dictation state.
 Version:        1.00.000
 Published:      
 Modified By:    Rick Toner
-Modified Date:  08/17/2026
+Modified Date:  12/22/2026
 Notes:          Runtime controller for the public BusyTag-WisprFlow-Automation project.
 Open Source:    This script is intended for public open-source distribution with the repository.
 Restrictions:   See the repository README and license terms when published.
 =============================================
 #>
 
-[CmdletBinding()]
+# 2026-12-22: Add a warm-controller Serve parameter set alongside one-shot Action mode.
+# Prior 2026-12-22 logic:
+# [CmdletBinding()]
+# param(
+#     [Parameter(Mandatory)]
+#     [ValidateSet('Start', 'Stop')]
+#     [string]$Action,
+#
+#     [string]$RequestId = ''
+# )
+[CmdletBinding(DefaultParameterSetName = 'Action')]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = 'Action')]
     [ValidateSet('Start', 'Stop')]
     # 2026-09-18: Accept a request-version parameter used to reject stale work.
     # Prior 2026-09-18 logic:
     # [string]$Action
     [string]$Action,
 
-    [string]$RequestId = ''
+    [Parameter(ParameterSetName = 'Action')]
+    [string]$RequestId = '',
+
+    [Parameter(Mandatory, ParameterSetName = 'Serve')]
+    [switch]$Serve,
+
+    [Parameter(Mandatory, ParameterSetName = 'Serve')]
+    [int]$ParentProcessId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +61,7 @@ $DeviceOfflinePath = Join-Path $LogDirectory 'DeviceOffline.flag'
 # Prior 2026-08-17 logic:
 # $CliPath = Join-Path $env:USERPROFILE 'busytag-cli\tools\net8.0\any\busytag-cli.dll'
 $CliPath = Join-Path $env:LOCALAPPDATA 'XferWorx\BusyTag-WisprFlow\Runtime\BusyTag.CLI\tools\net8.0\any\busytag-cli.dll'
+$script:IsFirstCommandAfterPortOpen = $false
 
 # 2026-08-17: Avoid a directory metadata write on every Start/Stop action.
 # Prior 2026-08-17 logic:
@@ -65,30 +83,63 @@ function Invoke-BusyTagCommand {
         [int]$TimeoutMilliseconds = 2500
     )
 
-    $SerialPort.DiscardInBuffer()
-    $SerialPort.Write("$Command`r`n")
-    $response = ''
-    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-
-    while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
-        # 2026-08-17: Read before sleeping so fast device responses are handled
-        # immediately instead of waiting through the polling interval.
-        # Prior 2026-08-17 logic:
-        # Start-Sleep -Milliseconds 40
-        # $response += $SerialPort.ReadExisting()
-        $response += $SerialPort.ReadExisting()
-
-        if ($response -match 'ERROR:\d+') {
-            throw "BusyTag rejected '$Command': $($response.Trim())"
-        }
-        if ($response -match $ExpectedPattern) {
-            return $response.Trim()
-        }
-
-        Start-Sleep -Milliseconds 20
+    # 2026-12-22: Retry the first command after opening the serial port once on
+    # timeout so the fixed 100 ms post-open settle sleep can be removed safely.
+    # Prior 2026-12-22 logic:
+    # $SerialPort.DiscardInBuffer()
+    # $SerialPort.Write("$Command`r`n")
+    # $response = ''
+    # $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    # while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+    #     $response += $SerialPort.ReadExisting()
+    #     if ($response -match 'ERROR:\d+') {
+    #         throw "BusyTag rejected '$Command': $($response.Trim())"
+    #     }
+    #     if ($response -match $ExpectedPattern) {
+    #         return $response.Trim()
+    #     }
+    #     Start-Sleep -Milliseconds 20
+    # }
+    # throw "Timed out waiting for BusyTag after '$Command'. Response: $($response.Trim())"
+    $maxAttempts = 1
+    if ((Test-Path -Path 'Variable:script:IsFirstCommandAfterPortOpen') -and $script:IsFirstCommandAfterPortOpen) {
+        $script:IsFirstCommandAfterPortOpen = $false
+        $maxAttempts = 2
     }
 
-    throw "Timed out waiting for BusyTag after '$Command'. Response: $($response.Trim())"
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $SerialPort.DiscardInBuffer()
+        $SerialPort.Write("$Command`r`n")
+        $response = ''
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+            # 2026-08-17: Read before sleeping so fast device responses are handled
+            # immediately instead of waiting through the polling interval.
+            # Prior 2026-08-17 logic:
+            # Start-Sleep -Milliseconds 40
+            # $response += $SerialPort.ReadExisting()
+            $response += $SerialPort.ReadExisting()
+
+            if ($response -match 'ERROR:\d+') {
+                throw "BusyTag rejected '$Command': $($response.Trim())"
+            }
+            if ($response -match $ExpectedPattern) {
+                return $response.Trim()
+            }
+
+            # 2026-12-22: Poll every 2 ms instead of 20 ms to reduce serial command latency.
+            # Prior 2026-12-22 logic:
+            # Start-Sleep -Milliseconds 20
+            Start-Sleep -Milliseconds 2
+        }
+
+        if ($attempt -lt $maxAttempts) {
+            continue
+        }
+
+        throw "Timed out waiting for BusyTag after '$Command'. Response: $($response.Trim())"
+    }
 }
 
 function Get-BusyTagState {
@@ -279,203 +330,454 @@ function Invoke-BusyTagImageUpload {
     throw 'The dictation image could not be uploaded after three attempts.'
 }
 
+function Test-BusyTagParentProcessAlive {
+    <#
+    .SYNOPSIS
+        Checks whether the parent AutoHotkey process is still running.
+
+    .DESCRIPTION
+        Used by warm-controller serve mode on WaitOne timeouts so the background
+        PowerShell host exits automatically if AutoHotkey terminates.
+    #>
+    param([int]$ProcessId)
+
+    if ($ProcessId -le 0) {
+        return $false
+    }
+
+    try {
+        $parentProcess = [System.Diagnostics.Process]::GetProcessById($ProcessId)
+        try {
+            return -not $parentProcess.HasExited
+        } catch [System.ComponentModel.Win32Exception] {
+            return $true
+        } finally {
+            $parentProcess.Dispose()
+        }
+    } catch [System.ArgumentException] {
+        return $false
+    } catch [System.InvalidOperationException] {
+        return $false
+    }
+}
+
+function Resolve-BusyTagPendingAction {
+    <#
+    .SYNOPSIS
+        Determines whether a desired-state snapshot requires a new action.
+
+    .DESCRIPTION
+        Compares DesiredState.json content against the last RequestId applied by
+        the warm controller. Returns an object with Action ('Start' or 'Stop')
+        and RequestId when new work is required, or $null otherwise.
+    #>
+    param(
+        [AllowNull()]
+        [object]$DesiredState,
+
+        [AllowEmptyString()]
+        [string]$LastAppliedRequestId = ''
+    )
+
+    if ($null -eq $DesiredState) {
+        return $null
+    }
+
+    $requestIdProp = $DesiredState.PSObject.Properties['RequestId']
+    $isRequestedProp = $DesiredState.PSObject.Properties['IsRequested']
+    if ($null -eq $requestIdProp -or $null -eq $isRequestedProp) {
+        return $null
+    }
+
+    $desiredRequestId = [string]$requestIdProp.Value
+    if ([string]::IsNullOrWhiteSpace($desiredRequestId)) {
+        return $null
+    }
+
+    if ($desiredRequestId -eq $LastAppliedRequestId) {
+        return $null
+    }
+
+    if ($null -eq $isRequestedProp.Value) {
+        return $null
+    }
+
+    $actionName = if ([bool]$isRequestedProp.Value) { 'Start' } else { 'Stop' }
+
+    [pscustomobject]@{
+        Action    = $actionName
+        RequestId = $desiredRequestId
+    }
+}
+
+# 2026-12-22: Refactor the single-action execution body into Invoke-BusyTagAction
+# using return instead of exit so both one-shot (-Action) and warm-controller (-Serve)
+# modes share the exact same serialized device logic.
+# Prior 2026-12-22 logic:
+# (The Start/Stop flow ran directly at script scope and exited with exit 0 / exit 1.)
+function Invoke-BusyTagAction {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Start', 'Stop')]
+        [string]$Action,
+
+        [AllowEmptyString()]
+        [string]$RequestId = '',
+
+        [object]$Config = $null,
+
+        [switch]$SuppressErrorRecord
+    )
+
+    if ($null -eq $Config) {
+        $Config = $script:config
+    }
+
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\XferWorx.BusyTag.WisprFlow')
+    $hasMutex = $false
+    $serialPort = $null
+
+    try {
+        try {
+            $hasMutex = $mutex.WaitOne(10000)
+        } catch [System.Threading.AbandonedMutexException] {
+            $hasMutex = $true
+        }
+        if (-not $hasMutex) {
+            throw 'Another BusyTag action did not finish within 10 seconds.'
+        }
+
+        # 2026-09-18: Validate both Start and Stop against the newest versioned
+        # request after acquiring the mutex so out-of-order waiters cannot act.
+        # Prior 2026-09-18 logic:
+        # if ($Action -eq 'Start') {
+        #     if (-not (Test-DictationRequested)) {
+        #         Write-AutomationLog 'CANCELLED: dictation was released before startup.'
+        #         exit 0
+        #     }
+        $expectedRequested = $Action -eq 'Start'
+        if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $expectedRequested)) {
+            Write-AutomationLog "COALESCED: superseded $Action request was skipped."
+            return 0
+        }
+
+        $configuredPort = [string]$Config.Port
+        if (-not (Test-BusyTagSerialPortAvailable -PortName $configuredPort)) {
+            Set-BusyTagDeviceAvailability -Available $false -PortName $configuredPort
+            return 0
+        }
+        Set-BusyTagDeviceAvailability -Available $true -PortName $configuredPort
+
+        # 2026-12-22: Skip opening the serial port on Stop when no saved baseline
+        # exists so idle/startup Stop requests do not contend with desktop apps.
+        # Prior 2026-12-22 logic:
+        # (Checked Test-Path -LiteralPath $StatePath only after opening $serialPort.)
+        if ($Action -eq 'Stop' -and -not (Test-Path -LiteralPath $StatePath)) {
+            Write-AutomationLog 'No saved state was present; nothing was restored.'
+            return 0
+        }
+
+        if ($Action -eq 'Start') {
+
+            # 2026-12-22: Query BusyTag and Luxafor* in a single Get-Process call
+            # (including in the wait loop and post-wait verification) to avoid
+            # repeated process-table scans.
+            # Prior 2026-12-22 logic:
+            # $managedProcesses = @(
+            #     @(Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue)
+            #     @(Get-Process -Name 'Luxafor*' -ErrorAction SilentlyContinue)
+            # ) | Where-Object { $null -ne $_ }
+            # if ($managedProcesses.Count -gt 0) {
+            #     $managedProcesses | Stop-Process -Force
+            #
+            #     $processDeadline = (Get-Date).AddSeconds(5)
+            #     while ((Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue) -and
+            #            (Get-Date) -lt $processDeadline) {
+            #         Start-Sleep -Milliseconds 100
+            #     }
+            #
+            #     if ((Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue) -or
+            #         (Get-Process -Name 'Luxafor*' -ErrorAction SilentlyContinue)) {
+            #         throw 'BusyTag or Luxafor did not close within 5 seconds.'
+            #     }
+            #
+            #     Write-AutomationLog 'BusyTag/Luxafor desktop apps were closed and will remain closed.'
+            # }
+            $managedProcesses = @(Get-Process -Name 'BusyTag','Luxafor*' -ErrorAction SilentlyContinue)
+            if ($managedProcesses.Count -gt 0) {
+                $managedProcesses | Stop-Process -Force
+
+                $processDeadline = (Get-Date).AddSeconds(5)
+                while ((Get-Process -Name 'BusyTag','Luxafor*' -ErrorAction SilentlyContinue) -and
+                       (Get-Date) -lt $processDeadline) {
+                    Start-Sleep -Milliseconds 100
+                }
+
+                if (Get-Process -Name 'BusyTag','Luxafor*' -ErrorAction SilentlyContinue) {
+                    throw 'BusyTag or Luxafor did not close within 5 seconds.'
+                }
+
+                Write-AutomationLog 'BusyTag/Luxafor desktop apps were closed and will remain closed.'
+            }
+        }
+
+        $serialPort = [System.IO.Ports.SerialPort]::new([string]$Config.Port, [int]$Config.BaudRate)
+        $serialPort.NewLine = "`r`n"
+        $serialPort.ReadTimeout = 250
+        $serialPort.WriteTimeout = 1000
+        $serialPort.DtrEnable = $true
+        $serialPort.RtsEnable = $true
+
+        $openDeadline = (Get-Date).AddSeconds(5)
+        while (-not $serialPort.IsOpen) {
+            try {
+                $serialPort.Open()
+            } catch [System.UnauthorizedAccessException] {
+                if ((Get-Date) -ge $openDeadline) {
+                    throw
+                }
+                Start-Sleep -Milliseconds 150
+            }
+        }
+        # 2026-12-22: Remove the fixed 100 ms settle sleep after opening the port;
+        # Invoke-BusyTagCommand retries the first command after open once on timeout.
+        # Prior 2026-12-22 logic:
+        # Start-Sleep -Milliseconds 100
+        $script:IsFirstCommandAfterPortOpen = $true
+
+        if ($Action -eq 'Start') {
+            # 2026-09-18: Preserve the first valid baseline until Stop restores it;
+            # never replace it with the dictation image during overlapping Starts.
+            # Prior 2026-09-18 logic:
+            # $previousState = Get-BusyTagState -SerialPort $serialPort
+            # $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
+            $previousState = $null
+            if (Test-Path -LiteralPath $StatePath -PathType Leaf) {
+                $previousState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+            } else {
+                $currentState = Get-BusyTagState -SerialPort $serialPort
+                $currentStateIsDictating =
+                    $currentState.CurrentImage -eq [string]$Config.DictatingImage -and
+                    $currentState.LedPins -eq [int]$Config.DictatingLedPins -and
+                    $currentState.LedHex -eq ([string]$Config.DictatingLedHex).ToUpperInvariant()
+
+                if ($currentStateIsDictating) {
+                    Write-AutomationLog 'WARNING: baseline capture skipped because the device already showed the dictation state.'
+                } else {
+                    $previousState = $currentState
+                    $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
+                }
+            }
+
+            # 2026-12-22: Send the LED command (AT+SC=) before the image command (AT+SP=)
+            # so the cyan glow appears immediately, keeping supersede checks between them.
+            # Prior 2026-12-22 logic:
+            # if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+            #     Write-AutomationLog 'COALESCED: Start was superseded before display.'
+            #     exit 0
+            # }
+            # try {
+            #     Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
+            # } catch {
+            #     if ($_.Exception.Message -notmatch 'ERROR:3') { throw }
+            #     if ($serialPort.IsOpen) { $serialPort.Close() }
+            #     $imagePath = Join-Path $ProjectRoot "Images\$($config.DictatingImage)"
+            #     if (-not (Invoke-BusyTagImageUpload -Port $serialPort.PortName -ImagePath $imagePath)) { exit 0 }
+            #     if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+            #         Write-AutomationLog 'COALESCED: Start was superseded after image upload.'
+            #         exit 0
+            #     }
+            #     $serialPort.Open()
+            #     Start-Sleep -Milliseconds 100
+            #     Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
+            # }
+            # if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+            #     Write-AutomationLog 'COALESCED: Start was superseded before LED override.'
+            #     exit 0
+            # }
+            # Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($config.DictatingLedPins),$($config.DictatingLedHex)" -ExpectedPattern 'OK' | Out-Null
+            if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+                Write-AutomationLog 'COALESCED: Start was superseded before LED override.'
+                return 0
+            }
+
+            Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($Config.DictatingLedPins),$($Config.DictatingLedHex)" -ExpectedPattern 'OK' | Out-Null
+
+            if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+                Write-AutomationLog 'COALESCED: Start was superseded before display.'
+                return 0
+            }
+
+            try {
+                Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($Config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
+            } catch {
+                if ($_.Exception.Message -notmatch 'ERROR:3') {
+                    throw
+                }
+
+                # 2026-08-14: Added upload fallback because managed desktop apps can
+                # remove the locally uploaded image from the device file set.
+                if ($serialPort.IsOpen) {
+                    $serialPort.Close()
+                }
+                $imagePath = Join-Path $ProjectRoot "Images\$($Config.DictatingImage)"
+                if (-not (Invoke-BusyTagImageUpload -Port $serialPort.PortName -ImagePath $imagePath)) {
+                    return 0
+                }
+
+                if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
+                    Write-AutomationLog 'COALESCED: Start was superseded after image upload.'
+                    return 0
+                }
+                $serialPort.Open()
+                # 2026-12-22: Remove the fixed 100 ms settle sleep after reopening the port;
+                # Invoke-BusyTagCommand retries the first command after open once on timeout.
+                # Prior 2026-12-22 logic:
+                # Start-Sleep -Milliseconds 100
+                $script:IsFirstCommandAfterPortOpen = $true
+                Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($Config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
+            }
+
+            # 2026-09-18: Distinguish a reusable baseline from an already-stuck
+            # dictation display that cannot safely be treated as the prior state.
+            # Prior 2026-09-18 logic:
+            # Write-AutomationLog "Dictating state enabled; saved image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
+            if ($null -ne $previousState) {
+                Write-AutomationLog "Dictating state enabled; baseline image '$($previousState.CurrentImage)' and LED $($previousState.LedHex) retained."
+            } else {
+                Write-AutomationLog 'Dictating state enabled; no restorable baseline was captured.'
+            }
+        } else {
+            if (-not (Test-Path -LiteralPath $StatePath)) {
+                Write-AutomationLog 'No saved state was present; nothing was restored.'
+                return 0
+            }
+
+            $previousState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+            # 2026-12-22: Restore the LED color before the image so the indicator
+            # clears immediately instead of waiting for the image switch.
+            # Prior 2026-12-22 logic:
+            # Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($previousState.CurrentImage)" -ExpectedPattern 'OK' | Out-Null
+            # Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($previousState.LedPins),$($previousState.LedHex)" -ExpectedPattern 'OK' | Out-Null
+            Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($previousState.LedPins),$($previousState.LedHex)" -ExpectedPattern 'OK' | Out-Null
+            Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($previousState.CurrentImage)" -ExpectedPattern 'OK' | Out-Null
+            Remove-Item -LiteralPath $StatePath -Force
+            Write-AutomationLog "Previous state restored: image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
+        }
+
+        return 0
+    } catch {
+        # 2026-09-18: A port that disappears during an action enters the normal
+        # offline state instead of producing an exception for every later toggle.
+        # Prior 2026-09-18 logic:
+        # Write-AutomationLog "ERROR: $($_.Exception.Message)"
+        # Write-Error $_
+        # exit 1
+        if ($null -ne $Config -and
+            -not (Test-BusyTagSerialPortAvailable -PortName ([string]$Config.Port))) {
+            Set-BusyTagDeviceAvailability -Available $false -PortName ([string]$Config.Port)
+            return 0
+        }
+
+        Write-AutomationLog "ERROR: $($_.Exception.Message)"
+        if (-not $SuppressErrorRecord) {
+            Write-Error $_ -ErrorAction Continue
+        }
+        return 1
+    } finally {
+        $script:IsFirstCommandAfterPortOpen = $false
+        if ($null -ne $serialPort) {
+            if ($serialPort.IsOpen) {
+                $serialPort.Close()
+            }
+            $serialPort.Dispose()
+        }
+        if ($hasMutex) {
+            $mutex.ReleaseMutex()
+        }
+        if ($null -ne $mutex) {
+            $mutex.Dispose()
+        }
+    }
+}
+
+function Invoke-BusyTagServer {
+    <#
+    .SYNOPSIS
+        Runs the warm controller event loop until the parent AutoHotkey process exits.
+
+    .DESCRIPTION
+        Waits on the named auto-reset wake event and applies any newer RequestId
+        found in DesiredState.json in-process, reusing the PowerShell host and
+        loaded configuration across hotkey transitions.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [int]$ParentProcessId,
+
+        [Parameter(Mandatory)]
+        [object]$Config,
+
+        [string]$WakeEventName = 'Local\XferWorx.BusyTag.WisprFlow.Wake',
+
+        [int]$WaitTimeoutMilliseconds = 1000
+    )
+
+    $Action = 'Serve'
+    $lastAppliedRequestId = ''
+    $wakeEvent = $null
+
+    try {
+        $wakeEvent = [System.Threading.EventWaitHandle]::new(
+            $false,
+            [System.Threading.EventResetMode]::AutoReset,
+            $WakeEventName
+        )
+        Write-AutomationLog "SERVER STARTED (PID=$PID, ParentPID=$ParentProcessId)."
+
+        while ($true) {
+            $signaled = $wakeEvent.WaitOne($WaitTimeoutMilliseconds)
+            if (-not $signaled -and -not (Test-BusyTagParentProcessAlive -ProcessId $ParentProcessId)) {
+                break
+            }
+
+            while ($true) {
+                try {
+                    $desiredState = Get-BusyTagDesiredState
+                    $pendingAction = Resolve-BusyTagPendingAction -DesiredState $desiredState -LastAppliedRequestId $lastAppliedRequestId
+                    if ($null -eq $pendingAction) {
+                        break
+                    }
+
+                    $lastAppliedRequestId = $pendingAction.RequestId
+                    $null = Invoke-BusyTagAction -Action $pendingAction.Action -RequestId $pendingAction.RequestId -Config $Config -SuppressErrorRecord
+                } catch {
+                    Write-AutomationLog "ERROR: unexpected server failure: $($_.Exception.Message)"
+                    break
+                }
+            }
+        }
+    } finally {
+        if ($null -ne $wakeEvent) {
+            $wakeEvent.Dispose()
+        }
+        Write-AutomationLog "SERVER STOPPED (PID=$PID)."
+    }
+}
+
 if (-not (Test-Path -LiteralPath $ConfigPath)) {
     throw "Configuration file not found: $ConfigPath"
 }
 
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
-$mutex = [System.Threading.Mutex]::new($false, 'Local\XferWorx.BusyTag.WisprFlow')
-$hasMutex = $false
-$serialPort = $null
 
-try {
-    $hasMutex = $mutex.WaitOne(10000)
-    if (-not $hasMutex) {
-        throw 'Another BusyTag action did not finish within 10 seconds.'
-    }
-
-    # 2026-09-18: Validate both Start and Stop against the newest versioned
-    # request after acquiring the mutex so out-of-order waiters cannot act.
-    # Prior 2026-09-18 logic:
-    # if ($Action -eq 'Start') {
-    #     if (-not (Test-DictationRequested)) {
-    #         Write-AutomationLog 'CANCELLED: dictation was released before startup.'
-    #         exit 0
-    #     }
-    $expectedRequested = $Action -eq 'Start'
-    if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $expectedRequested)) {
-        Write-AutomationLog "COALESCED: superseded $Action request was skipped."
-        exit 0
-    }
-
-    $configuredPort = [string]$config.Port
-    if (-not (Test-BusyTagSerialPortAvailable -PortName $configuredPort)) {
-        Set-BusyTagDeviceAvailability -Available $false -PortName $configuredPort
-        exit 0
-    }
-    Set-BusyTagDeviceAvailability -Available $true -PortName $configuredPort
-
-    if ($Action -eq 'Start') {
-
-        # 2026-08-14: Expanded shutdown coverage to include Luxafor processes.
-        # Prior 2026-08-14 logic:
-        # $busyTagProcesses = Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue
-        # if ($null -ne $busyTagProcesses) { $busyTagProcesses | Stop-Process -Force }
-        $managedProcesses = @(
-            @(Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue)
-            @(Get-Process -Name 'Luxafor*' -ErrorAction SilentlyContinue)
-        ) | Where-Object { $null -ne $_ }
-        if ($managedProcesses.Count -gt 0) {
-            $managedProcesses | Stop-Process -Force
-
-            $processDeadline = (Get-Date).AddSeconds(5)
-            while ((Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue) -and
-                   (Get-Date) -lt $processDeadline) {
-                Start-Sleep -Milliseconds 100
-            }
-
-            if ((Get-Process -Name 'BusyTag' -ErrorAction SilentlyContinue) -or
-                (Get-Process -Name 'Luxafor*' -ErrorAction SilentlyContinue)) {
-                throw 'BusyTag or Luxafor did not close within 5 seconds.'
-            }
-
-            Write-AutomationLog 'BusyTag/Luxafor desktop apps were closed and will remain closed.'
-        }
-    }
-
-    $serialPort = [System.IO.Ports.SerialPort]::new([string]$config.Port, [int]$config.BaudRate)
-    $serialPort.NewLine = "`r`n"
-    $serialPort.ReadTimeout = 250
-    $serialPort.WriteTimeout = 1000
-    $serialPort.DtrEnable = $true
-    $serialPort.RtsEnable = $true
-
-    $openDeadline = (Get-Date).AddSeconds(5)
-    while (-not $serialPort.IsOpen) {
-        try {
-            $serialPort.Open()
-        } catch [System.UnauthorizedAccessException] {
-            if ((Get-Date) -ge $openDeadline) {
-                throw
-            }
-            Start-Sleep -Milliseconds 150
-        }
-    }
-    Start-Sleep -Milliseconds 100
-
-    if ($Action -eq 'Start') {
-        # 2026-09-18: Preserve the first valid baseline until Stop restores it;
-        # never replace it with the dictation image during overlapping Starts.
-        # Prior 2026-09-18 logic:
-        # $previousState = Get-BusyTagState -SerialPort $serialPort
-        # $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
-        $previousState = $null
-        if (Test-Path -LiteralPath $StatePath -PathType Leaf) {
-            $previousState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-        } else {
-            $currentState = Get-BusyTagState -SerialPort $serialPort
-            $currentStateIsDictating =
-                $currentState.CurrentImage -eq [string]$config.DictatingImage -and
-                $currentState.LedPins -eq [int]$config.DictatingLedPins -and
-                $currentState.LedHex -eq ([string]$config.DictatingLedHex).ToUpperInvariant()
-
-            if ($currentStateIsDictating) {
-                Write-AutomationLog 'WARNING: baseline capture skipped because the device already showed the dictation state.'
-            } else {
-                $previousState = $currentState
-                $previousState | ConvertTo-Json | Set-Content -LiteralPath $StatePath -Encoding UTF8
-            }
-        }
-
-        # Prior 2026-09-18 logic:
-        # if (-not (Test-DictationRequested)) {
-        #     Write-AutomationLog 'CANCELLED: dictation was released before display.'
-        if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
-            Write-AutomationLog 'COALESCED: Start was superseded before display.'
-            exit 0
-        }
-
-        try {
-            Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
-        } catch {
-            if ($_.Exception.Message -notmatch 'ERROR:3') {
-                throw
-            }
-
-            # 2026-08-14: Added upload fallback because managed desktop apps can
-            # remove the locally uploaded image from the device file set.
-            if ($serialPort.IsOpen) {
-                $serialPort.Close()
-            }
-            $imagePath = Join-Path $ProjectRoot "Images\$($config.DictatingImage)"
-            if (-not (Invoke-BusyTagImageUpload -Port $serialPort.PortName -ImagePath $imagePath)) {
-                exit 0
-            }
-
-            if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
-                Write-AutomationLog 'COALESCED: Start was superseded after image upload.'
-                exit 0
-            }
-            $serialPort.Open()
-            Start-Sleep -Milliseconds 100
-            Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($config.DictatingImage)" -ExpectedPattern 'OK' | Out-Null
-        }
-
-        # Prior 2026-09-18 logic:
-        # if (-not (Test-DictationRequested)) {
-        #     Write-AutomationLog 'CANCELLED: dictation was released before LED override.'
-        if (-not (Test-BusyTagRequestCurrent -ExpectedRequested $true)) {
-            Write-AutomationLog 'COALESCED: Start was superseded before LED override.'
-            exit 0
-        }
-
-        Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($config.DictatingLedPins),$($config.DictatingLedHex)" -ExpectedPattern 'OK' | Out-Null
-        # 2026-09-18: Distinguish a reusable baseline from an already-stuck
-        # dictation display that cannot safely be treated as the prior state.
-        # Prior 2026-09-18 logic:
-        # Write-AutomationLog "Dictating state enabled; saved image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
-        if ($null -ne $previousState) {
-            Write-AutomationLog "Dictating state enabled; baseline image '$($previousState.CurrentImage)' and LED $($previousState.LedHex) retained."
-        } else {
-            Write-AutomationLog 'Dictating state enabled; no restorable baseline was captured.'
-        }
-    } else {
-        if (-not (Test-Path -LiteralPath $StatePath)) {
-            Write-AutomationLog 'No saved state was present; nothing was restored.'
-            exit 0
-        }
-
-        $previousState = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-        Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SP=$($previousState.CurrentImage)" -ExpectedPattern 'OK' | Out-Null
-        Invoke-BusyTagCommand -SerialPort $serialPort -Command "AT+SC=$($previousState.LedPins),$($previousState.LedHex)" -ExpectedPattern 'OK' | Out-Null
-        Remove-Item -LiteralPath $StatePath -Force
-        Write-AutomationLog "Previous state restored: image '$($previousState.CurrentImage)' and LED $($previousState.LedHex)."
-    }
-} catch {
-    # 2026-09-18: A port that disappears during an action enters the normal
-    # offline state instead of producing an exception for every later toggle.
-    # Prior 2026-09-18 logic:
-    # Write-AutomationLog "ERROR: $($_.Exception.Message)"
-    # Write-Error $_
-    # exit 1
-    if ($null -ne $config -and
-        -not (Test-BusyTagSerialPortAvailable -PortName ([string]$config.Port))) {
-        Set-BusyTagDeviceAvailability -Available $false -PortName ([string]$config.Port)
-        exit 0
-    }
-
-    Write-AutomationLog "ERROR: $($_.Exception.Message)"
-    Write-Error $_
-    exit 1
-} finally {
-    if ($null -ne $serialPort) {
-        if ($serialPort.IsOpen) {
-            $serialPort.Close()
-        }
-        $serialPort.Dispose()
-    }
-    if ($hasMutex) {
-        $mutex.ReleaseMutex()
-    }
-    $mutex.Dispose()
+# 2026-12-22: Dispatch between warm-controller serve mode and one-shot action mode.
+# Prior 2026-12-22 logic:
+# (Ran the one-shot Start/Stop block directly at script scope.)
+if ($PSCmdlet.ParameterSetName -eq 'Serve') {
+    Invoke-BusyTagServer -ParentProcessId $ParentProcessId -Config $config
+    exit 0
 }
+
+$exitCode = Invoke-BusyTagAction -Action $Action -RequestId $RequestId -Config $config
+exit $exitCode
