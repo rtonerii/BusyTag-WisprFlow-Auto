@@ -232,7 +232,12 @@ CheckBusyTagDeviceConnection(*) {
         return
     }
 
-    try portName := Trim(FileRead(BusyTagDeviceOfflineFlag))
+    ; 2026-12-22: Strip line breaks as well; AutoHotkey's default Trim removes
+    ; only spaces and tabs, so a trailing CRLF made the port lookup always fail
+    ; and the offline marker never cleared.
+    ; Prior 2026-12-22 logic:
+    ; try portName := Trim(FileRead(BusyTagDeviceOfflineFlag))
+    try portName := Trim(FileRead(BusyTagDeviceOfflineFlag), " `t`r`n")
     catch
         return
 

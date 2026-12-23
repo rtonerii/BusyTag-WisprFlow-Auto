@@ -224,7 +224,11 @@ function Set-BusyTagDeviceAvailability {
     }
 
     if (-not (Test-Path -LiteralPath $DeviceOfflinePath -PathType Leaf)) {
-        Set-Content -LiteralPath $DeviceOfflinePath -Value $PortName -Encoding UTF8
+        # 2026-12-22: Write the port name without a trailing line break so the
+        # AutoHotkey reconnect monitor reads an exact COM port name.
+        # Prior 2026-12-22 logic:
+        # Set-Content -LiteralPath $DeviceOfflinePath -Value $PortName -Encoding UTF8
+        Set-Content -LiteralPath $DeviceOfflinePath -Value $PortName -Encoding UTF8 -NoNewline
         Write-AutomationLog "DEVICE OFFLINE: serial port '$PortName' is not registered; device actions are paused."
     }
 }
