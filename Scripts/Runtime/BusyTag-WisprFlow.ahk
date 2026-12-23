@@ -24,6 +24,14 @@ global BusyTagPendingRequestId := ""
 global BusyTagReconnectInFlight := false
 global BusyTagActionDebounceMilliseconds := 75
 global BusyTagReconnectPollMilliseconds := 5000
+; 2026-12-22: Track the warm PowerShell controller process, process handle,
+; wake event, and relaunch cooldown so transitions signal an existing host
+; instead of spawning one and shutdown terminates only the exact process instance.
+global BusyTagWakeEventName := "Local\XferWorx.BusyTag.WisprFlow.Wake"
+global BusyTagServerPid := 0
+global BusyTagServerHandle := 0
+global BusyTagServerLastLaunchTick := 0
+global BusyTagServerRelaunchCooldownMilliseconds := 30000
 ; 2026-08-20: Use the PowerShell host selected during installation.
 ; Prior 2026-08-20 logic:
 global WindowsPowerShell := A_WinDir "\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -40,6 +48,11 @@ try {
 }
 WriteBusyTagRuntimeStatus("Running")
 SetDictationRequested(false)
+; 2026-12-22: Launch the warm controller hidden once at startup using the same
+; PowerShell host and remember its PID.
+; Prior 2026-12-22 logic:
+; (No background controller was started; each hotkey transition spawned pwsh.)
+StartBusyTagServer(true)
 SetTimer(CheckBusyTagDeviceConnection, BusyTagReconnectPollMilliseconds)
 OnExit(ShutdownBusyTagRuntime)
 
@@ -214,10 +227,112 @@ RunBusyTagAction(action, requestId, waitForCompletion := false) {
             if (exitCode != 0)
                 TrayTip("BusyTag automation", "The " action " action failed. Check the Logs folder.", 5)
         } else {
-            Run(command, A_ScriptDir, "Hide")
+            ; 2026-12-22: Signal the warm controller event instead of spawning a
+            ; new PowerShell process; if OpenEventW fails, fall back to one-shot
+            ; Run and relaunch the server at most once per 30 seconds.
+            ; Prior 2026-12-22 logic:
+            ; Run(command, A_ScriptDir, "Hide")
+            if (!SignalBusyTagServer()) {
+                Run(command, A_ScriptDir, "Hide")
+                StartBusyTagServer()
+            }
         }
     } catch as err {
         TrayTip("BusyTag automation", err.Message, 5)
+    }
+}
+
+; Launches the warm PowerShell controller hidden and records its process handle.
+StartBusyTagServer(force := false) {
+    global BusyTagRuntimeScript, WindowsPowerShell
+    global BusyTagServerPid, BusyTagServerHandle
+    global BusyTagServerLastLaunchTick, BusyTagServerRelaunchCooldownMilliseconds
+
+    if (!force && BusyTagServerLastLaunchTick != 0) {
+        elapsed := A_TickCount - BusyTagServerLastLaunchTick
+        if (elapsed >= 0 && elapsed < BusyTagServerRelaunchCooldownMilliseconds)
+            return false
+    }
+
+    ; 2026-12-22: Close any earlier server process handle before relaunching so
+    ; old handles are not leaked and exited PIDs are released.
+    if (BusyTagServerHandle) {
+        try DllCall("kernel32\CloseHandle", "Ptr", BusyTagServerHandle, "Int")
+        BusyTagServerHandle := 0
+    }
+
+    command := Format('"{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}" -Serve -ParentProcessId {3}',
+        WindowsPowerShell, BusyTagRuntimeScript, ProcessExist())
+    serverPid := 0
+    try {
+        BusyTagServerLastLaunchTick := A_TickCount
+        Run(command, A_ScriptDir, "Hide", &serverPid)
+        BusyTagServerPid := serverPid
+        ; 2026-12-22: Open and retain a SYNCHRONIZE | PROCESS_TERMINATE
+        ; (0x00100001) handle to the server process so Windows cannot reuse its
+        ; PID and shutdown terminates only this exact process instance.
+        ; Prior 2026-12-22 logic:
+        ; (Stored only BusyTagServerPid without holding a process handle.)
+        if (serverPid)
+            BusyTagServerHandle := DllCall("kernel32\OpenProcess", "UInt", 0x00100001, "Int", 0, "UInt", serverPid, "Ptr")
+        return true
+    } catch {
+        BusyTagServerPid := 0
+        BusyTagServerHandle := 0
+        return false
+    }
+}
+
+; Signals the warm controller's named auto-reset wake event.
+SignalBusyTagServer() {
+    global BusyTagWakeEventName
+
+    ; EVENT_MODIFY_STATE (0x0002)
+    eventHandle := DllCall("kernel32\OpenEventW", "UInt", 0x0002, "Int", 0, "WStr", BusyTagWakeEventName, "Ptr")
+    if (!eventHandle)
+        return false
+
+    signaled := false
+    try {
+        signaled := DllCall("kernel32\SetEvent", "Ptr", eventHandle, "Int") != 0
+    } finally {
+        DllCall("kernel32\CloseHandle", "Ptr", eventHandle, "Int")
+    }
+    return signaled
+}
+
+; Closes the warm PowerShell controller process during listener shutdown.
+StopBusyTagServer() {
+    global BusyTagServerPid, BusyTagServerHandle
+
+    ; 2026-12-22: Terminate through the held process handle only when
+    ; WaitForSingleObject confirms the process is still running, avoiding
+    ; PID-reuse termination of an unrelated process.
+    ; Prior 2026-12-22 logic:
+    ; if (!BusyTagServerPid)
+    ;     return
+    ;
+    ; try {
+    ;     if (ProcessExist(BusyTagServerPid))
+    ;         ProcessClose(BusyTagServerPid)
+    ; } catch {
+    ; }
+    ; BusyTagServerPid := 0
+    handle := BusyTagServerHandle
+    BusyTagServerHandle := 0
+    BusyTagServerPid := 0
+
+    if (!handle)
+        return
+
+    try {
+        ; WAIT_TIMEOUT (0x102) confirms the original server process is still running.
+        waitResult := DllCall("kernel32\WaitForSingleObject", "Ptr", handle, "UInt", 0, "UInt")
+        if (waitResult = 0x102)
+            DllCall("kernel32\TerminateProcess", "Ptr", handle, "UInt", 0, "Int")
+    } catch {
+    } finally {
+        try DllCall("kernel32\CloseHandle", "Ptr", handle, "Int")
     }
 }
 
@@ -232,7 +347,12 @@ CheckBusyTagDeviceConnection(*) {
         return
     }
 
-    try portName := Trim(FileRead(BusyTagDeviceOfflineFlag))
+    ; 2026-12-22: Strip line breaks as well; AutoHotkey's default Trim removes
+    ; only spaces and tabs, so a trailing CRLF made the port lookup always fail
+    ; and the offline marker never cleared.
+    ; Prior 2026-12-22 logic:
+    ; try portName := Trim(FileRead(BusyTagDeviceOfflineFlag))
+    try portName := Trim(FileRead(BusyTagDeviceOfflineFlag), " `t`r`n")
     catch
         return
 
@@ -242,7 +362,12 @@ CheckBusyTagDeviceConnection(*) {
     BusyTagReconnectInFlight := true
     BusyTagPendingAction := ""
     BusyTagPendingRequestId := ""
-    currentRequestId := BusyTagSessionId "-" BusyTagRequestSequence
+    ; 2026-12-22: Publish a fresh RequestId on reconnect so the warm controller
+    ; sees a RequestId change and clears the offline marker instead of skipping
+    ; the previously processed RequestId.
+    ; Prior 2026-12-22 logic:
+    ; currentRequestId := BusyTagSessionId "-" BusyTagRequestSequence
+    currentRequestId := SetDictationRequested(BusyTagIsDictating)
     currentAction := BusyTagIsDictating ? "Start" : "Stop"
     RunBusyTagAction(currentAction, currentRequestId)
     SetTimer(ResetBusyTagReconnectAttempt, -10000)
@@ -271,6 +396,10 @@ ShutdownBusyTagRuntime(*) {
     requestId := SetDictationRequested(false)
     WriteBusyTagRuntimeStatus("Stopping")
     RunBusyTagAction("Stop", requestId, true)
+    ; 2026-12-22: Close the warm controller process after the final one-shot Stop finishes.
+    ; Prior 2026-12-22 logic:
+    ; (No persistent controller process existed to close.)
+    StopBusyTagServer()
     WriteBusyTagRuntimeStatus("Stopped")
 }
 
