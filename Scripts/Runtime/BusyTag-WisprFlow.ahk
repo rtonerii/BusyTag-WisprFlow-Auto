@@ -24,10 +24,12 @@ global BusyTagPendingRequestId := ""
 global BusyTagReconnectInFlight := false
 global BusyTagActionDebounceMilliseconds := 75
 global BusyTagReconnectPollMilliseconds := 5000
-; 2026-12-22: Track the warm PowerShell controller process, wake event, and
-; relaunch cooldown so transitions signal an existing host instead of spawning one.
+; 2026-12-22: Track the warm PowerShell controller process, process handle,
+; wake event, and relaunch cooldown so transitions signal an existing host
+; instead of spawning one and shutdown terminates only the exact process instance.
 global BusyTagWakeEventName := "Local\XferWorx.BusyTag.WisprFlow.Wake"
 global BusyTagServerPid := 0
+global BusyTagServerHandle := 0
 global BusyTagServerLastLaunchTick := 0
 global BusyTagServerRelaunchCooldownMilliseconds := 30000
 ; 2026-08-20: Use the PowerShell host selected during installation.
@@ -240,15 +242,23 @@ RunBusyTagAction(action, requestId, waitForCompletion := false) {
     }
 }
 
-; Launches the warm PowerShell controller hidden and records its PID.
+; Launches the warm PowerShell controller hidden and records its process handle.
 StartBusyTagServer(force := false) {
     global BusyTagRuntimeScript, WindowsPowerShell
-    global BusyTagServerPid, BusyTagServerLastLaunchTick, BusyTagServerRelaunchCooldownMilliseconds
+    global BusyTagServerPid, BusyTagServerHandle
+    global BusyTagServerLastLaunchTick, BusyTagServerRelaunchCooldownMilliseconds
 
     if (!force && BusyTagServerLastLaunchTick != 0) {
         elapsed := A_TickCount - BusyTagServerLastLaunchTick
         if (elapsed >= 0 && elapsed < BusyTagServerRelaunchCooldownMilliseconds)
             return false
+    }
+
+    ; 2026-12-22: Close any earlier server process handle before relaunching so
+    ; old handles are not leaked and exited PIDs are released.
+    if (BusyTagServerHandle) {
+        try DllCall("kernel32\CloseHandle", "Ptr", BusyTagServerHandle, "Int")
+        BusyTagServerHandle := 0
     }
 
     command := Format('"{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}" -Serve -ParentProcessId {3}',
@@ -258,9 +268,17 @@ StartBusyTagServer(force := false) {
         BusyTagServerLastLaunchTick := A_TickCount
         Run(command, A_ScriptDir, "Hide", &serverPid)
         BusyTagServerPid := serverPid
+        ; 2026-12-22: Open and retain a SYNCHRONIZE | PROCESS_TERMINATE
+        ; (0x00100001) handle to the server process so Windows cannot reuse its
+        ; PID and shutdown terminates only this exact process instance.
+        ; Prior 2026-12-22 logic:
+        ; (Stored only BusyTagServerPid without holding a process handle.)
+        if (serverPid)
+            BusyTagServerHandle := DllCall("kernel32\OpenProcess", "UInt", 0x00100001, "Int", 0, "UInt", serverPid, "Ptr")
         return true
     } catch {
         BusyTagServerPid := 0
+        BusyTagServerHandle := 0
         return false
     }
 }
@@ -285,17 +303,37 @@ SignalBusyTagServer() {
 
 ; Closes the warm PowerShell controller process during listener shutdown.
 StopBusyTagServer() {
-    global BusyTagServerPid
+    global BusyTagServerPid, BusyTagServerHandle
 
-    if (!BusyTagServerPid)
+    ; 2026-12-22: Terminate through the held process handle only when
+    ; WaitForSingleObject confirms the process is still running, avoiding
+    ; PID-reuse termination of an unrelated process.
+    ; Prior 2026-12-22 logic:
+    ; if (!BusyTagServerPid)
+    ;     return
+    ;
+    ; try {
+    ;     if (ProcessExist(BusyTagServerPid))
+    ;         ProcessClose(BusyTagServerPid)
+    ; } catch {
+    ; }
+    ; BusyTagServerPid := 0
+    handle := BusyTagServerHandle
+    BusyTagServerHandle := 0
+    BusyTagServerPid := 0
+
+    if (!handle)
         return
 
     try {
-        if (ProcessExist(BusyTagServerPid))
-            ProcessClose(BusyTagServerPid)
+        ; WAIT_TIMEOUT (0x102) confirms the original server process is still running.
+        waitResult := DllCall("kernel32\WaitForSingleObject", "Ptr", handle, "UInt", 0, "UInt")
+        if (waitResult = 0x102)
+            DllCall("kernel32\TerminateProcess", "Ptr", handle, "UInt", 0, "Int")
     } catch {
+    } finally {
+        try DllCall("kernel32\CloseHandle", "Ptr", handle, "Int")
     }
-    BusyTagServerPid := 0
 }
 
 ; Checks the device-offline marker without launching a polling process.

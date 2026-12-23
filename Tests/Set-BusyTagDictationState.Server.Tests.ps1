@@ -218,13 +218,33 @@ Describe 'Serial port and latency optimizations (AST checks)' {
         $openCalls.Count | Should -BeGreaterOrEqual 2
     }
 
-    It 'polls every 2 ms and keeps the 2500 ms default timeout in Invoke-BusyTagCommand' {
+    It 'uses a 300 ms Thread.Yield spin with 15 ms fallback sleep and 2500 ms default timeout in Invoke-BusyTagCommand' {
         $cmdAst = $script:FunctionsByName['Invoke-BusyTagCommand']
         $timeoutParam = $cmdAst.Body.ParamBlock.Parameters | Where-Object {
             $_.Name.VariablePath.UserPath -eq 'TimeoutMilliseconds'
         }
         $timeoutParam | Should -Not -BeNullOrEmpty
         $timeoutParam.DefaultValue.Value | Should -Be 2500
+
+        $yieldCalls = @($cmdAst.FindAll(
+            {
+                param($node)
+                $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Member.Extent.Text -eq 'Yield' -and
+                $node.Expression.Extent.Text -match 'System\.Threading\.Thread'
+            },
+            $true
+        ))
+        $yieldCalls | Should -HaveCount 1
+        $yieldParent = $yieldCalls[0].Parent
+        $yieldDiscarded =
+            ($yieldParent -is [System.Management.Automation.Language.ConvertExpressionAst] -and
+                $yieldParent.Type.TypeName.Name -eq 'void') -or
+            ($yieldParent.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $yieldParent.Parent.Left.Extent.Text -eq '$null')
+        $yieldDiscarded | Should -BeTrue -Because 'Thread.Yield() returns a bool that must be discarded so it does not pollute command output'
+
+        $cmdAst.Extent.Text | Should -Match 'ElapsedMilliseconds\s+-lt\s+300\b'
 
         $sleepCommands = @($cmdAst.FindAll(
             {
@@ -235,7 +255,8 @@ Describe 'Serial port and latency optimizations (AST checks)' {
             $true
         ))
         $sleepCommands | Should -HaveCount 1
-        $sleepCommands[0].Extent.Text | Should -Match '-Milliseconds\s+2\b'
+        $sleepCommands[0].Extent.Text | Should -Match '-Milliseconds\s+15\b'
+        $sleepCommands[0].Extent.Text | Should -Not -Match '-Milliseconds\s+2\b'
         $sleepCommands[0].Extent.Text | Should -Not -Match '-Milliseconds\s+20\b'
     }
 
@@ -453,5 +474,50 @@ Describe 'Invoke-BusyTagServer loop behavior (mocked, no serial port)' {
         $script:testApplied[1].RequestId | Should -Be 'sess-3-2'
         ($script:testLogs -join "`n") | Should -Match 'ERROR:.*Simulated unexpected action failure'
         ($script:testLogs -join "`n") | Should -Match 'SERVER STOPPED'
+    }
+
+    It 'keeps looping and processes a second desired state when Write-AutomationLog and Invoke-BusyTagAction both throw' {
+        $script:testLogAttempts = 0
+        $script:testApplied = [System.Collections.Generic.List[object]]::new()
+        $script:testDesiredQueue = [System.Collections.Generic.Queue[object]]::new()
+        $script:testDesiredQueue.Enqueue([pscustomobject]@{ RequestId = 'sess-4-1'; IsRequested = $true })
+        $script:testDesiredQueue.Enqueue([pscustomobject]@{ RequestId = 'sess-4-2'; IsRequested = $false })
+        $script:testLastDesired = [pscustomobject]@{ RequestId = 'sess-4-2'; IsRequested = $false }
+        $script:testAliveChecks = 0
+
+        Mock Write-AutomationLog {
+            $script:testLogAttempts++
+            throw 'The process cannot access the file because it is being used by another process.'
+        }
+        Mock Test-BusyTagParentProcessAlive {
+            $script:testAliveChecks++
+            return $script:testAliveChecks -lt 3
+        }
+        Mock Get-BusyTagDesiredState {
+            if ($script:testDesiredQueue.Count -gt 0) {
+                $script:testLastDesired = $script:testDesiredQueue.Dequeue()
+            }
+            return $script:testLastDesired
+        }
+        Mock Invoke-BusyTagAction {
+            $script:testApplied.Add([pscustomobject]@{ Action = $Action; RequestId = $RequestId })
+            if ($RequestId -eq 'sess-4-1') {
+                throw 'Simulated action failure under locked log'
+            }
+            return 0
+        }
+
+        $wakeName = "Local\XferWorx.BusyTag.Test.$([guid]::NewGuid().ToString('N'))"
+        $fakeConfig = [pscustomobject]@{ Port = 'COM99'; BaudRate = 1500000 }
+
+        { Invoke-BusyTagServer -ParentProcessId 12345 -Config $fakeConfig -WakeEventName $wakeName -WaitTimeoutMilliseconds 30 } |
+            Should -Not -Throw
+
+        $script:testApplied.Count | Should -Be 2
+        $script:testApplied[0].Action | Should -Be 'Start'
+        $script:testApplied[0].RequestId | Should -Be 'sess-4-1'
+        $script:testApplied[1].Action | Should -Be 'Stop'
+        $script:testApplied[1].RequestId | Should -Be 'sess-4-2'
+        $script:testLogAttempts | Should -BeGreaterOrEqual 3
     }
 }

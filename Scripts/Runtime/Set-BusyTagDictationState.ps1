@@ -128,10 +128,17 @@ function Invoke-BusyTagCommand {
                 return $response.Trim()
             }
 
-            # 2026-12-22: Poll every 2 ms instead of 20 ms to reduce serial command latency.
+            # 2026-12-22: Spin with Thread.Yield() for the first 300 ms after sending
+            # so fast replies are not delayed by the ~15.6 ms Windows timer resolution,
+            # then fall back to Start-Sleep -Milliseconds 15 until the timeout.
             # Prior 2026-12-22 logic:
             # Start-Sleep -Milliseconds 20
-            Start-Sleep -Milliseconds 2
+            # Start-Sleep -Milliseconds 2
+            if ($stopwatch.ElapsedMilliseconds -lt 300) {
+                [void][System.Threading.Thread]::Yield()
+            } else {
+                Start-Sleep -Milliseconds 15
+            }
         }
 
         if ($attempt -lt $maxAttempts) {
@@ -733,7 +740,13 @@ function Invoke-BusyTagServer {
             [System.Threading.EventResetMode]::AutoReset,
             $WakeEventName
         )
-        Write-AutomationLog "SERVER STARTED (PID=$PID, ParentPID=$ParentProcessId)."
+        # 2026-12-22: Guard server log writes so a transient log file lock cannot terminate the server.
+        # Prior 2026-12-22 logic:
+        # Write-AutomationLog "SERVER STARTED (PID=$PID, ParentPID=$ParentProcessId)."
+        try {
+            Write-AutomationLog "SERVER STARTED (PID=$PID, ParentPID=$ParentProcessId)."
+        } catch {
+        }
 
         while ($true) {
             $signaled = $wakeEvent.WaitOne($WaitTimeoutMilliseconds)
@@ -752,7 +765,13 @@ function Invoke-BusyTagServer {
                     $lastAppliedRequestId = $pendingAction.RequestId
                     $null = Invoke-BusyTagAction -Action $pendingAction.Action -RequestId $pendingAction.RequestId -Config $Config -SuppressErrorRecord
                 } catch {
-                    Write-AutomationLog "ERROR: unexpected server failure: $($_.Exception.Message)"
+                    # 2026-12-22: Guard server log writes so a transient log file lock cannot terminate the server loop.
+                    # Prior 2026-12-22 logic:
+                    # Write-AutomationLog "ERROR: unexpected server failure: $($_.Exception.Message)"
+                    try {
+                        Write-AutomationLog "ERROR: unexpected server failure: $($_.Exception.Message)"
+                    } catch {
+                    }
                     break
                 }
             }
@@ -761,7 +780,13 @@ function Invoke-BusyTagServer {
         if ($null -ne $wakeEvent) {
             $wakeEvent.Dispose()
         }
-        Write-AutomationLog "SERVER STOPPED (PID=$PID)."
+        # 2026-12-22: Guard server shutdown log writes so a locked log cannot raise an unhandled error on exit.
+        # Prior 2026-12-22 logic:
+        # Write-AutomationLog "SERVER STOPPED (PID=$PID)."
+        try {
+            Write-AutomationLog "SERVER STOPPED (PID=$PID)."
+        } catch {
+        }
     }
 }
 
