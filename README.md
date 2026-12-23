@@ -18,7 +18,7 @@ Future improvements may include a more complete installer, version and update ma
 
 ## Related terms and keywords
 
-BusyTag Wispr Flow automation; Luxafor BusyTag status light; Windows dictation indicator; Ctrl+Windows hotkey; modifier-only hotkey; key-down and key-up detection; AutoHotkey v2; PowerShell serial-port automation; COM3 device control; BusyTag image upload; LED status restoration; temporary device-state override; Microsoft Teams presence light; Windows logon startup; Windows Task Scheduler; user-local runtime installation; BusyTag CLI; .NET 8 runtime; retry and cancellation handling.
+BusyTag Wispr Flow automation; Luxafor BusyTag status light; Windows dictation indicator; Ctrl+Windows hotkey; modifier-only hotkey; key-down and key-up detection; AutoHotkey v2; PowerShell serial-port automation; COM3 device control; BusyTag image upload; LED status restoration; temporary device-state override; Microsoft Teams presence light; Windows logon startup; Windows Task Scheduler; user-local runtime installation; BusyTag CLI; .NET 8 runtime; retry and cancellation handling; warm PowerShell controller; named event signaling; low-latency hotkey automation; Pester unit tests.
 
 ## What it does
 
@@ -37,6 +37,30 @@ The desktop applications are intentionally not restarted automatically. The user
 The device uses firmware 2.0, which does not support the older local-server commands found in some documentation. The selected implementation therefore uses direct BusyTag serial commands for state capture, display, LED control, and restoration.
 
 When a vendor application has removed the dictation image from the device, the PowerShell controller detects the missing-image response and uploads the local image as a capped fallback.
+
+### Warm controller
+
+Starting a new PowerShell process for every key press cost about half a second before any device work began. The AutoHotkey listener therefore starts one long-running controller when it loads:
+
+```text
+Set-BusyTagDictationState.ps1 -Serve -ParentProcessId <AutoHotkey PID>
+```
+
+Each key press or release writes the requested state to `DesiredState.json` and signals the controller through the named event `Local\XferWorx.BusyTag.WisprFlow.Wake`. The controller always applies the newest requested state, so rapid press-and-release cycles settle on the final state rather than replaying every transition. It opens COM3 only for the duration of each action, leaving the port free for the BusyTag desktop application while dictation is idle.
+
+- If the controller is not running, the listener falls back to a one-shot `-Action Start|Stop` process and relaunches the controller (at most once every 30 seconds).
+- The controller exits on its own within about one second after the AutoHotkey listener closes.
+- A failed action or log write is recorded and does not stop the controller.
+- The runtime log records `SERVER STARTED` and `SERVER STOPPED` lines for each controller session.
+
+Measured on a BusyTag with PowerShell 7.6:
+
+| Transition | One process per key press | Warm controller |
+|---|---|---|
+| Key press → dictation image and cyan LEDs | about 950 ms | about 270 ms |
+| Key release → prior state restored | about 780 ms | about 200 ms |
+
+The LED color is sent before the image, so the cyan glow appears first while the image (the slowest step, about 140 ms on the device) is still changing.
 
 ## Project layout
 
@@ -58,6 +82,9 @@ BusyTag-WisprFlow-Automation\
 │   └── Startup\
 │       ├── Start-BusyTagAutomation-Manual-Launch.bat
 │       └── Start-BusyTagAutomation-Scheduled.bat
+├── Tests\
+│   ├── Set-BusyTagDictationState.Tests.ps1
+│   └── Set-BusyTagDictationState.Server.Tests.ps1
 └── README.md
 ```
 
@@ -160,6 +187,13 @@ Direct BusyTag state query:
 
 ```powershell
 .\Scripts\Setup\Get-BusyTagState.ps1
+```
+
+Unit tests (Pester 5; they never open the serial port or use the network):
+
+```powershell
+Import-Module Pester -MinimumVersion 5.0
+Invoke-Pester .\Tests -Output Detailed
 ```
 
 Runtime log and status-file locations are documented in `Documentation\WisprFlow-Runtime-Notes.md`.
